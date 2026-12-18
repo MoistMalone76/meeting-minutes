@@ -1,0 +1,26 @@
+# secrets
+.env
+
+# python
+__pycache__/
+*.pyc
+
+# generated / large data
+models/
+library/
+recordings/
+benchmark/data/
+benchmark/manifest*.jsonl
+Live Transcription.exe
+
+# vendor app artifacts (proprietary - not redistributed)
+apk/
+source/
+js/
+assets/index.android.bundle
+assets/mind.html
+local-web/localhost_8081/vendor/ort/
+
+# OS junk
+Thumbs.db
+desktop.ini

@@ -1,0 +1,12 @@
+torch
+transformers
+soundfile
+soxr
+av
+wordfreq
+silero-vad
+onnxruntime
+google-genai
+ctranslate2
+faster-whisper
+mcp<2

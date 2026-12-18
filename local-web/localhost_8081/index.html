@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recorder</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#1f6f5c">
+<style>
+:root{--bg:#f6f7f5;--panel:#fff;--ink:#1c2321;--mute:#66706c;--line:#d9ded9;--accent:#1f6f5c;--rec:#c0392b}
+@media (prefers-color-scheme:dark){:root{--bg:#141817;--panel:#1d2220;--ink:#e8ece9;--mute:#97a29d;--line:#2f3835;--accent:#4fb89c;--rec:#ef6a5b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Georgia,"Times New Roman",serif}
+main{max-width:640px;margin:0 auto;padding:24px 16px 64px}
+h1{font-size:1.5rem;margin:0 0 4px}
+p.sub{margin:0 0 20px;color:var(--mute)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px;margin-bottom:16px}
+label{display:flex;flex-direction:column;font:600 .8rem system-ui,sans-serif;color:var(--mute);gap:4px;margin-bottom:12px}
+select,input[type=text]{font:1rem system-ui,sans-serif;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+button{font:600 .95rem system-ui,sans-serif;padding:10px 16px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer;margin-right:8px}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.stop{background:var(--rec);border-color:var(--rec);color:#fff}
+button:disabled{opacity:.45;cursor:not-allowed}
+#status{display:flex;align-items:center;gap:10px;font:600 1rem system-ui,sans-serif;margin-top:14px}
+#dot{width:12px;height:12px;border-radius:50%;background:var(--line)}
+#dot.on{background:var(--rec);animation:pulse 1.2s infinite}
+@media (prefers-reduced-motion:reduce){#dot.on{animation:none}}
+@keyframes pulse{50%{opacity:.3}}
+#timer{font-variant-numeric:tabular-nums;color:var(--mute)}
+#meter{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:12px}
+#bar{height:100%;width:0;background:var(--accent);transition:width .08s}
+#msg{color:var(--rec);font:600 .9rem system-ui,sans-serif;min-height:1.2em}
+.note{font:.85rem system-ui,sans-serif;color:var(--mute)}
+audio{width:100%;margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+<h1>Recorder</h1>
+<p class="sub">Records audio and saves it as an MP3.</p>
+
+<section class="panel">
+  <label>File name<input type="text" id="title" placeholder="meeting"></label>
+  <label>Microphone<select id="mic"><option value="">Default microphone</option></select></label>
+  <div>
+    <button class="primary" id="start">Record</button>
+    <button id="pause" disabled>Pause</button>
+    <button class="stop" id="stop" disabled>Stop</button>
+  </div>
+  <div id="status"><span id="dot"></span><span id="state">Ready</span><span id="timer">00:00:00</span></div>
+  <div id="meter"><div id="bar"></div></div>
+  <p id="msg"></p>
+</section>
+
+<section class="panel">
+  <span class="note" id="fileInfo">No recording yet.</span>
+  <audio id="player" controls hidden></audio>
+  <div style="margin-top:12px">
+    <button id="download" disabled>Download MP3</button>
+  </div>
+</section>
+
+<section class="panel">
+  <label>Gemini API key (paste your own - it stays on this device)
+    <input type="password" id="gemKey" placeholder="AIza..." autocomplete="off">
+  </label>
+  <div>
+    <button id="gemForget">Forget key</button>
+    <button id="gemTx" disabled>Transcribe</button>
+    <button id="gemDiar" disabled>Transcribe + speakers</button>
+    <button id="gemSave" disabled>Download transcript</button>
+  </div>
+  <p class="note" id="gemState">Record something first. Needs internet.</p>
+  <pre id="gemText" style="white-space:pre-wrap;font:0.95rem system-ui,sans-serif;max-height:320px;overflow:auto"></pre>
+</section>
+
+<section class="panel">
+  <label>Live transcription (optional, PC)
+    <input type="text" id="liveUrl" value="ws://localhost:8765">
+  </label>
+  <label>Context words (optional)
+    <input type="text" id="liveContext" placeholder="names, radio check, MCMC...">
+  </label>
+  <label>Server password (optional)
+    <input type="password" id="liveToken" placeholder="only if the server was started with --token" autocomplete="off">
+  </label>
+  <div>
+    <button id="liveConnect">Connect</button>
+    <button id="liveDisconnect" disabled>Disconnect</button>
+    <label style="display:inline-flex;flex-direction:row;align-items:center;gap:6px;min-width:0;margin:0 0 0 8px">
+      <input type="checkbox" id="liveAuto" checked style="width:auto"> Auto-connect on record
+    </label>
+  </div>
+  <p class="note" id="liveState">Not connected. Start realtime_server.py on the PC, connect, then record.</p>
+  <div id="liveText" style="white-space:pre-wrap;font:0.95rem system-ui,sans-serif"></div>
+</section>
+</main>
+
+<script src="vendor/lamejs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let stream, recorder, chunks = [], audioBlob, mp3Blob, ctx, raf;
+let running = false, paused = false, startMs = 0, elapsed = 0, tick;
+
+const fmt = s => [s/3600, s%3600/60, s%60].map(n => String(Math.floor(n)).padStart(2,'0')).join(':');
+const now = () => elapsed + (running && !paused ? Date.now() - startMs : 0);
+const msg = t => $('msg').textContent = t || '';
+
+async function listMics(){
+  try{
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+    const cur = $('mic').value;
+    $('mic').innerHTML = '<option value="">Default microphone</option>' +
+      devs.map(d => `<option value="${d.deviceId}">${d.label || 'Microphone'}</option>`).join('');
+    $('mic').value = cur;
+  }catch(e){}
+}
+listMics();
+
+function drawMeter(analyser){
+  const buf = new Uint8Array(analyser.fftSize);
+  (function loop(){
+    analyser.getByteTimeDomainData(buf);
+    let peak = 0; for(const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+    $('bar').style.width = Math.min(100, peak / 128 * 140) + '%';
+    raf = requestAnimationFrame(loop);
+  })();
+}
+
+function setUI(){
+  $('start').disabled = running;
+  $('pause').disabled = !running; $('pause').textContent = paused ? 'Resume' : 'Pause';
+  $('stop').disabled = !running;
+  $('dot').classList.toggle('on', running && !paused);
+  $('state').textContent = !running ? 'Ready' : paused ? 'Paused' : 'Recording';
+}
+
+// MP3 via lamejs: decode the recorded webm/opus to PCM here, then encode
+// in a worker so a long meeting doesn't freeze the UI.
+const MP3_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+
+async function decodeForMp3(blob){
+  const buf = await blob.arrayBuffer();
+  const ac = new AudioContext();
+  let audio;
+  try { audio = await ac.decodeAudioData(buf); } finally { ac.close().catch(() => {}); }
+
+  let rate = audio.sampleRate;
+  const ch = audio.numberOfChannels, len = audio.length;
+  const mono = new Float32Array(len);
+  for (let c = 0; c < ch; c++) {
+    const d = audio.getChannelData(c);
+    for (let i = 0; i < len; i++) mono[i] += d[i] / ch;
+  }
+
+  // MP3 only supports certain sample rates - resample if needed.
+  let samples = mono;
+  if (!MP3_RATES.includes(rate)) {
+    rate = 16000;
+    const off = new OfflineAudioContext(1, Math.ceil(audio.duration * rate), rate);
+    const src = off.createBufferSource();
+    const b = off.createBuffer(1, len, audio.sampleRate);
+    b.copyToChannel(mono, 0);
+    src.buffer = b; src.connect(off.destination); src.start();
+    samples = (await off.startRendering()).getChannelData(0);
+  }
+  return { samples: new Float32Array(samples), rate };
+}
+
+const MP3_WORKER_SRC = `
+self.onmessage = (e) => {
+  const { pcm, sampleRate, kbps } = e.data;
+  const enc = new lamejs.Mp3Encoder(1, sampleRate, kbps || 64);
+  const pcm16 = new Int16Array(pcm.length);
+  for (let i = 0; i < pcm.length; i++) {
+    const v = Math.max(-1, Math.min(1, pcm[i]));
+    pcm16[i] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+  }
+  const out = [];
+  const block = 1152;
+  for (let i = 0; i < pcm16.length; i += block) {
+    const mp3 = enc.encodeBuffer(pcm16.subarray(i, i + block));
+    if (mp3.length) out.push(mp3);
+    if (i % (block * 200) === 0) self.postMessage({ type: 'progress', frac: i / pcm16.length });
+  }
+  const tail = enc.flush();
+  if (tail.length) out.push(tail);
+  self.postMessage({ type: 'done', mp3: new Blob(out, { type: 'audio/mpeg' }) });
+};`;
+
+function mp3Worker(){
+  const lameUrl = new URL('vendor/lamejs.min.js', location.href).href;
+  const src = `importScripts(${JSON.stringify(lameUrl)});\n` + MP3_WORKER_SRC;
+  return new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+}
+
+async function encodeMp3(blob){
+  const { samples, rate } = await decodeForMp3(blob);
+  const worker = mp3Worker();
+  try {
+    return await new Promise((resolve, reject) => {
+      worker.onmessage = e => {
+        const m = e.data;
+        if (m.type === 'done') resolve(m.mp3);
+        else if (m.type === 'progress') $('fileInfo').textContent = 'Converting to MP3... ' + Math.round(m.frac * 100) + '%';
+      };
+      worker.onerror = err => reject(new Error(err.message || 'MP3 worker failed'));
+      worker.postMessage({ pcm: samples, sampleRate: rate, kbps: 64 }, [samples.buffer]);
+    });
+  } finally {
+    worker.terminate();
+  }
+}
+
+const slug = () => ($('title').value.trim() || 'meeting').replace(/[^\w]+/g,'-').toLowerCase() + '-' + new Date().toISOString().slice(0,10);
+function save(blob, name){
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+}
+
+$('start').onclick = async () => {
+  msg(''); mp3Blob = null; audioBlob = null; chunks = []; elapsed = 0; stream = recorder = ctx = null;
+  $('player').hidden = true; $('download').disabled = true; $('fileInfo').textContent = 'Recording...';
+  $('gemTx').disabled = $('gemDiar').disabled = $('gemSave').disabled = true;
+  try{
+    const id = $('mic').value;
+    stream = await navigator.mediaDevices.getUserMedia({audio: id ? {deviceId:{exact:id}} : true});
+  }catch(e){ msg('Microphone blocked or not found. Allow mic access for this site.'); return; }
+  await listMics();
+
+  if(!window.MediaRecorder || !window.lamejs){
+    msg('Recording is not supported in this browser.');
+    stream.getTracks().forEach(t => t.stop());
+    return;
+  }
+
+  const recOpts = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? { mimeType: 'audio/webm;codecs=opus' } : undefined;
+  recorder = new MediaRecorder(stream, recOpts);
+  recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+  recorder.onstop = async () => {
+    audioBlob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+    $('player').src = URL.createObjectURL(audioBlob); $('player').hidden = false;
+    $('fileInfo').textContent = 'Converting to MP3...';
+    try{
+      mp3Blob = await encodeMp3(audioBlob);
+      $('download').disabled = false;
+      $('gemTx').disabled = $('gemDiar').disabled = false;
+      $('gemState').textContent = 'Recording ready. Transcribe with Gemini (needs internet) or use the live panel.';
+      $('fileInfo').textContent = `MP3 ready — ${(mp3Blob.size/1024).toFixed(0)} KB, ${fmt(now()/1000)}`;
+      save(mp3Blob, slug() + '.mp3');
+    }catch(e){
+      $('fileInfo').textContent = '';
+      msg('MP3 conversion failed: ' + (e && e.message ? e.message : e));
+    }
+  };
+  recorder.start(1000);
+
+  ctx = new AudioContext(); const an = ctx.createAnalyser();
+  ctx.createMediaStreamSource(stream).connect(an); drawMeter(an);
+  if ($('liveAuto').checked) await openLive();
+  startLive();
+
+  running = true; paused = false; startMs = Date.now();
+  tick = setInterval(() => $('timer').textContent = fmt(now()/1000), 250);
+  setUI();
+};
+
+$('pause').onclick = () => {
+  if(!paused){ elapsed += Date.now() - startMs; recorder && recorder.pause(); paused = true; }
+  else{ startMs = Date.now(); recorder && recorder.resume(); paused = false; }
+  setUI();
+};
+
+$('stop').onclick = () => {
+  elapsed = now(); running = false; paused = false;
+  clearInterval(tick); cancelAnimationFrame(raf); $('bar').style.width = '0';
+  stopLive();
+  if(recorder && recorder.state !== 'inactive') recorder.stop();
+  stream && stream.getTracks().forEach(t => t.stop()); ctx && ctx.close();
+  setUI();
+};
+
+$('download').onclick = () => mp3Blob && save(mp3Blob, slug() + '.mp3');
+
+// --- optional Gemini transcription (cloud, needs internet) ---
+let gemText = '';
+const GEM_MODEL_PLAIN = 'gemini-transcribe-1';
+const GEM_MODEL_DIAR = 'gemini-3.5-flash';
+if (localStorage.getItem('gemKey')) $('gemKey').value = localStorage.getItem('gemKey');
+$('gemKey').onchange = () => localStorage.setItem('gemKey', $('gemKey').value.trim());
+$('gemForget').onclick = () => {
+  localStorage.removeItem('gemKey');
+  $('gemKey').value = '';
+  $('gemState').textContent = 'Key removed from this phone.';
+};
+
+const blobToB64 = b => new Promise((res, rej) => {
+  const r = new FileReader();
+  r.onload = () => res(String(r.result).split(',')[1]);
+  r.onerror = rej;
+  r.readAsDataURL(b);
+});
+
+const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
+const GEMINI_UPLOAD = 'https://generativelanguage.googleapis.com/upload/v1beta/files';
+
+// Long meetings are too big for an inline request (20 MB limit), so upload
+// them through the Files API and reference the file URI instead.
+async function uploadAudio(blob, key){
+  const start = await fetch(GEMINI_UPLOAD, {
+    method: 'POST',
+    headers: {
+      'x-goog-api-key': key,
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(blob.size),
+      'X-Goog-Upload-Header-Content-Type': blob.type || 'audio/mpeg',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ file: { display_name: 'meeting recording' } })
+  });
+  if (!start.ok) throw new Error('upload start HTTP ' + start.status);
+  const uploadUrl = start.headers.get('x-goog-upload-url');
+  if (!uploadUrl) throw new Error('no upload URL returned (CORS?)');
+  const done = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: {
+      'x-goog-api-key': key,
+      'X-Goog-Upload-Command': 'upload, finalize',
+      'X-Goog-Upload-Offset': '0'
+    },
+    body: blob
+  });
+  if (!done.ok) throw new Error('upload HTTP ' + done.status);
+  let file = (await done.json()).file;
+  for (let i = 0; i < 60 && String(file.state || '').toUpperCase().includes('PROCESSING'); i++) {
+    await new Promise(r => setTimeout(r, 2000));
+    const fr = await fetch(`${GEMINI_API}/${file.name}`, { headers: { 'x-goog-api-key': key } });
+    file = await fr.json();
+  }
+  return file;
+}
+
+async function fetchWithRetry(url, options, timeoutMs = 300000, retries = 1){
+  for (let attempt = 0; ; attempt++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const r = await fetch(url, { ...options, signal: ctl.signal });
+      if ((r.status === 429 || r.status >= 500) && attempt < retries) {
+        await new Promise(res => setTimeout(res, 3000));
+        continue;
+      }
+      return r;
+    } catch (e) {
+      if (attempt >= retries) throw e;
+      await new Promise(res => setTimeout(res, 3000));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function geminiTranscribe(diar){
+  const key = $('gemKey').value.trim();
+  if (!key) { $('gemState').textContent = 'Paste your Gemini API key first.'; return; }
+  if (!mp3Blob) { $('gemState').textContent = 'No recording yet.'; return; }
+  $('gemTx').disabled = $('gemDiar').disabled = true;
+  $('gemState').textContent = 'Sending to Gemini...';
+  try{
+    const prompt = diar
+      ? 'Transcribe this meeting with speaker diarization. One line per turn: Speaker N [mm:ss]: text. Keep the words verbatim (Malay/English), do not summarize.'
+      : 'Transcribe this recording verbatim with [mm:ss] timestamps per turn. Keep the original words, do not summarize.';
+    let audioPart;
+    if (mp3Blob.size > 15 * 1024 * 1024) {
+      $('gemState').textContent = 'Uploading large recording...';
+      const file = await uploadAudio(mp3Blob, key);
+      audioPart = { type: 'audio', uri: file.uri, mime_type: file.mimeType || 'audio/mpeg' };
+    } else {
+      audioPart = { type: 'audio', data: await blobToB64(mp3Blob), mime_type: 'audio/mpeg' };
+    }
+    $('gemState').textContent = 'Sending to Gemini...';
+    const r = await fetchWithRetry('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        model: diar ? GEM_MODEL_DIAR : GEM_MODEL_PLAIN,
+        input: [audioPart, { type: 'text', text: prompt }]
+      })
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + (await r.text()).slice(0, 160));
+    const j = await r.json();
+    gemText = (j.steps || []).filter(s => s.type === 'model_output')
+      .flatMap(s => s.content || []).filter(c => c.type === 'text')
+      .map(c => c.text).join('\n').trim();
+    $('gemText').textContent = gemText || '(empty)';
+    $('gemState').textContent = gemText ? 'Done.' : 'Gemini returned nothing.';
+    $('gemSave').disabled = !gemText;
+  }catch(e){
+    $('gemState').textContent = 'Failed: ' + e.message;
+  }finally{
+    $('gemTx').disabled = $('gemDiar').disabled = false;
+  }
+}
+$('gemTx').onclick = () => geminiTranscribe(false);
+$('gemDiar').onclick = () => geminiTranscribe(true);
+$('gemSave').onclick = () => gemText && save(new Blob([gemText], {type:'text/plain'}), slug() + '-gemini.txt');
+
+// --- optional live streaming to the PC realtime_server ---
+let liveWs = null, liveProc = null, liveSrc = null, liveGain = null, livePartialEl = null;
+const liveSay = t => $('liveState').textContent = t;
+function liveLine(t){
+  if (livePartialEl) { livePartialEl.remove(); livePartialEl = null; }
+  const d = document.createElement('p'); d.textContent = t; $('liveText').appendChild(d);
+}
+function livePartial(t){
+  if (!livePartialEl) {
+    livePartialEl = document.createElement('p');
+    livePartialEl.style.opacity = '0.55'; livePartialEl.style.fontStyle = 'italic';
+    $('liveText').appendChild(livePartialEl);
+  }
+  livePartialEl.textContent = t;
+  $('liveText').appendChild(livePartialEl);
+}
+
+$('liveConnect').onclick = () => openLive();
+
+const LSget = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const LSset = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+
+// Remember the server address and context words between sessions.
+if (LSget('liveUrl')) $('liveUrl').value = LSget('liveUrl');
+if (LSget('liveContext')) $('liveContext').value = LSget('liveContext');
+if (LSget('liveToken')) $('liveToken').value = LSget('liveToken');
+$('liveAuto').checked = LSget('liveAuto') !== '0';
+$('liveAuto').onchange = () => LSset('liveAuto', $('liveAuto').checked ? '1' : '0');
+
+function openLive(){
+  const url = $('liveUrl').value.trim();
+  if (!url) return Promise.resolve(false);
+  if (liveWs && liveWs.readyState === 1) return Promise.resolve(true);
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = ok => { if (!settled) { settled = true; resolve(ok); } };
+    try { liveWs = new WebSocket(url); } catch (e) { liveSay('Bad URL: ' + e.message); finish(false); return; }
+    liveWs.binaryType = 'arraybuffer';
+    const timer = setTimeout(() => finish(false), 4000);
+    liveWs.onopen = () => {
+      clearTimeout(timer);
+      liveSay('Connected to ' + url);
+      $('liveConnect').disabled = true; $('liveDisconnect').disabled = false;
+      LSset('liveUrl', url); LSset('liveContext', $('liveContext').value || '');
+      finish(true);
+    };
+    liveWs.onmessage = ev => {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.type === 'line') liveLine(m.text);
+        else if (m.type === 'partial') livePartial(m.text);
+        else if (m.type === 'error') liveSay('Server error: ' + m.text);
+        else if (m.type === 'ready') liveSay('Streaming...');
+        else if (m.type === 'done') liveSay('Stream finished.');
+      } catch (e) {}
+    };
+    liveWs.onerror = () => { liveSay('Connection failed. Is realtime_server.py running and reachable?'); finish(false); };
+    liveWs.onclose = () => {
+      clearTimeout(timer);
+      liveSay('Disconnected.');
+      $('liveConnect').disabled = false; $('liveDisconnect').disabled = true;
+      liveWs = null; finish(false);
+    };
+  });
+}
+
+$('liveDisconnect').onclick = () => { stopLive(); if (liveWs) liveWs.close(); };
+
+function startLive(){
+  if (!liveWs || liveWs.readyState !== 1) return;
+  liveWs.send(JSON.stringify({ type: 'start', sampleRate: ctx.sampleRate, context: ($('liveContext').value || '').trim(), token: ($('liveToken').value || '').trim() }));
+  liveSrc = ctx.createMediaStreamSource(stream);
+  liveProc = ctx.createScriptProcessor(4096, 1, 1);
+  liveGain = ctx.createGain(); liveGain.gain.value = 0; // mute passthrough
+  liveProc.onaudioprocess = e => {
+    if (liveWs && liveWs.readyState === 1) liveWs.send(e.inputBuffer.getChannelData(0).slice().buffer);
+  };
+  liveSrc.connect(liveProc); liveProc.connect(liveGain); liveGain.connect(ctx.destination);
+}
+
+function stopLive(){
+  if (liveWs && liveWs.readyState === 1) liveWs.send(JSON.stringify({ type: 'stop' }));
+  try { liveProc && liveProc.disconnect(); liveSrc && liveSrc.disconnect(); liveGain && liveGain.disconnect(); } catch (e) {}
+  liveProc = liveSrc = liveGain = null;
+}
+
+setUI();
+</script>
+<script>
+// Register the service worker so the app works offline once installed.
+if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  });
+}
+</script>
+</body>
+</html>
