@@ -8,6 +8,20 @@ Two things live here:
    from the running WebAPK on the phone on 2026-12-16 after the original
    folder was lost.
 
+## Benchmark
+
+`benchmark/` scores Manglish ASR quality (WER/CER) on Malaysian audio:
+
+- `make_manifest.py` - 15 clips from Synth-Manglish (TTS, CC-BY-4.0)
+- `make_manifest_real.py` - real podcast speech from Malaysian-Emilia-v2
+  (CC-BY-NC-4.0, needs one 1.6 GB shard)
+- `run_benchmark.py --backend gemini|fast|local` - score our MCP backends
+- `run_benchmark.py --command "my-stt {audio}"` - score any external CLI
+
+Measured so far: Synth-Manglish 5.2% WER (Gemini) vs 20.8% (local Malaysian
+Whisper); real podcast speech 30.8% vs 62.2%. See `benchmark/README.md`.
+The audio clips and reports are generated locally and not committed.
+
 ## 1. 1376 Eyewear (com.caitun.outeyeai)
 
 Ported from the Xiaomi 17 Ultra on 2026-12-16.
